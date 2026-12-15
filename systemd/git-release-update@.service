@@ -8,5 +8,4 @@ ConditionPathExists=/etc/git-release-update/%i.env
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/git-release-update/%i.env
-Environment=GRU_CONFIG_FILE=/etc/git-release-update/%i.env
 ExecStart=/usr/local/bin/git-release-update

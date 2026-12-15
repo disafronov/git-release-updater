@@ -98,24 +98,29 @@ Each instance reads `/etc/git-release-update/<instance>.env`, a systemd
 | `GRU_GIT_USER` | yes | User owning the checkout; Git runs as this user. |
 | `GRU_SYSTEMD_UNIT` | yes | systemd unit restarted after a revision change. |
 | `GRU_INITIALIZE` | no | Set to `1` for a one-time non-fast-forward switch. |
-| `GRU_CONFIG_FILE` | no | EnvironmentFile whose ownership and mode are validated. The shipped service unit sets it. |
 
 Examples for both consumers live in `examples/`. Replace paths, users and unit
 names with the real ones; the examples deliberately use placeholders.
 
 ## Trust boundaries
 
-- The configuration file is trusted: systemd reads it as root, and the
-  updater validates that it is root-owned and not writable by group or others.
-  Protect it like any other root-owned configuration.
+- `/etc/git-release-update` and the per-instance EnvironmentFile are trusted
+  deployment configuration. systemd reads the file as root *before* the
+  updater starts, so the updater cannot validate it in time: keep the
+  directory and every parent path root-owned and not writable by group or
+  others, and the file root-owned with mode 0600. Anything that can write the
+  file can execute code as root through variables such as `BASH_ENV`.
 - The checkout is *not* trusted. Git always runs as `GRU_GIT_USER` with that
   user's `HOME`, so repository hooks, filters and configuration can only run
   with the checkout owner's privileges, never as root.
 - Credentials are never copied or stored by the updater. Git uses the owner's
-  existing SSH keys, agent or HTTPS credential helper. Prompts are disabled
-  (`GIT_TERMINAL_PROMPT=0`, SSH `BatchMode=yes`), but SSH host key verification
-  is left enabled. Unknown host keys fail the run; populate `known_hosts` for
-  the checkout owner beforehand.
+  existing SSH keys, agent or HTTPS credential helper. `GIT_TERMINAL_PROMPT=0`
+  is set and a noninteractive SSH default (`BatchMode=yes`) is supplied only
+  when neither `GIT_SSH_COMMAND`, `GIT_SSH` nor `core.sshCommand` is configured;
+  an operator's SSH command, such as a per-repository deploy key, is preserved.
+  SSH host key verification is never disabled. Unknown host keys fail the run;
+  populate `known_hosts` for the checkout owner beforehand. Prefer SSH keys or
+  a credential helper over credentials embedded in the remote URL.
 - `systemctl` runs as root from the updater service, so the configured unit
   name is trusted input.
 - The updater makes no application health guarantees and performs no data
@@ -163,13 +168,19 @@ deployed revision, it logs the situation and changes nothing.
   the target commit is already deployed.
 - An intentionally stopped unit (`inactive`) is not started. The checkout is
   still updated, and the next service start uses the new revision.
-- If the restart fails, the updater switches back to the previous commit,
-  attempts to restart the previous revision, and still exits non-zero. A
-  failed recovery is reported as such.
+- If the restart fails, the updater records a pending rollback, switches back
+  to the previous commit, restarts the previous revision, and still exits
+  non-zero. The rollback is marked applied only after that restart succeeds:
+  an interruption or another restart failure is retried by the next
+  invocation. A unit that was running before the update is restarted even if
+  the failed restart left it inactive; an intentionally stopped unit is not
+  started.
 - Before switching, the updater records a `pending` state. If the run is
-  interrupted between the switch and the restart, the next invocation restarts
-  the already checked-out revision instead of mistaking it for success. If the
-  checkout is still at the previous commit, the pending state is discarded.
+  interrupted between the switch and the restart, the next invocation verifies
+  that the checkout is clean and at the recorded revision, then restarts the
+  already checked-out revision instead of mistaking it for success. If the
+  checkout is still at the previous commit, the pending state is discarded
+  because no restart is owed.
 - The lock and state files are per canonical checkout:
   `/run/lock/git-release-update/` and `/var/lib/git-release-update/` when run
   as root, a per-user runtime directory otherwise.
@@ -192,7 +203,10 @@ with status 2 instead of touching the checkout.
 | 5 | Restart or rollback failure; inspect the journal. |
 
 All diagnostics go to stderr, which systemd forwards to the journal. The
-updater never prints configured secrets; Git's own errors are passed through.
+updater never prints the configured remote URL (it shows a remote name or
+`<remote-url>`) and never prints credentials. Git's own diagnostics are passed
+through unchanged and may echo the remote URL or local paths; do not embed
+credentials in remote URLs.
 
 ## Testing
 
@@ -206,8 +220,9 @@ The tests need no root, network, credentials or running services. They cover
 numerical ordering, pre-release exclusion, annotated/lightweight tags,
 ambiguous and moved tags, no-op and no-downgrade runs, dirty checkouts,
 untracked/ignored collisions, remote/fetch/checkout failures, restart failure
-and rollback, interruption recovery and concurrent runs. CI runs the same
-tests plus ShellCheck and `systemd-analyze verify`.
+and rollback, interrupted update and rollback recovery, SSH command precedence
+and concurrent runs. CI runs the same tests plus ShellCheck and
+`systemd-analyze verify`.
 
 ## Limitations
 

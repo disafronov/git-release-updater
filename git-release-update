@@ -42,9 +42,11 @@ remote=
 git_user=
 git_home=
 git_uid=
+# Noninteractive SSH default is only supplied when the operator configured
+# no SSH command of their own.
+git_ssh_default=1
 unit=
 initialize=0
-config_file=
 
 lock_file=
 state_file=
@@ -56,6 +58,7 @@ state_prev_version=
 state_prev_tag=
 state_prev_commit=
 state_prev_ref=
+state_prev_active=
 
 head_commit=
 current_version=
@@ -81,7 +84,6 @@ deployed revision changes. Configuration comes from environment variables:
   GRU_GIT_USER       user owning the checkout; Git runs as this user (required)
   GRU_SYSTEMD_UNIT   systemd unit to restart after a revision change (required)
   GRU_INITIALIZE     set to 1 for a one-time non-fast-forward switch
-  GRU_CONFIG_FILE    optional root-owned EnvironmentFile to validate
 
 Exit codes: 0 success or no-op, 1 configuration error, 2 another instance is
 running, 3 remote or fetch error, 4 unsafe checkout, 5 restart or rollback
@@ -95,7 +97,6 @@ load_config() {
   git_user=${GRU_GIT_USER:-}
   unit=${GRU_SYSTEMD_UNIT:-}
   initialize=${GRU_INITIALIZE:-0}
-  config_file=${GRU_CONFIG_FILE:-}
 
   [[ -n $checkout_input ]] || die "$EX_CONFIG" "GRU_CHECKOUT is required"
   [[ $checkout_input == /* ]] || die "$EX_CONFIG" "GRU_CHECKOUT must be an absolute path"
@@ -122,24 +123,6 @@ remote_display() {
   else
     printf '<remote-url>'
   fi
-}
-
-# check_config_file verifies the optional EnvironmentFile that systemd read as
-# root. A file writable by an unprivileged user would turn into root code
-# execution through the variables it can set.
-check_config_file() {
-  [[ -n $config_file ]] || return 0
-  [[ -f $config_file && ! -L $config_file ]] ||
-    die "$EX_CONFIG" "GRU_CONFIG_FILE is not a regular file: $config_file"
-  local owner mode expected
-  owner=$(stat -c '%u' -- "$config_file") || die "$EX_CONFIG" "cannot stat GRU_CONFIG_FILE"
-  mode=$(stat -c '%a' -- "$config_file") || die "$EX_CONFIG" "cannot stat GRU_CONFIG_FILE"
-  expected=0
-  (( EUID == 0 )) || expected=$EUID
-  (( owner == expected )) ||
-    die "$EX_CONFIG" "GRU_CONFIG_FILE must be owned by uid $expected (found $owner)"
-  (( (8#$mode & 8#022) == 0 )) ||
-    die "$EX_CONFIG" "GRU_CONFIG_FILE must not be writable by group or others (mode $mode)"
 }
 
 require_tools() {
@@ -182,12 +165,27 @@ as_git_user() {
     -u GIT_ALTERNATE_OBJECT_DIRECTORIES
   )
   local -a env_sets=(HOME="$git_home" GIT_TERMINAL_PROMPT=0)
-  [[ -n ${GIT_SSH_COMMAND:-} ]] || env_sets+=("GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+  (( git_ssh_default )) && env_sets+=("GIT_SSH_COMMAND=ssh -o BatchMode=yes")
 
   if (( EUID == 0 )) && (( git_uid != 0 )); then
     runuser -u "$git_user" -- env "${env_opts[@]}" "${env_sets[@]}" git -C "$checkout" "$@"
   else
     env "${env_opts[@]}" "${env_sets[@]}" git -C "$checkout" "$@"
+  fi
+}
+
+# select_ssh_default decides whether as_git_user supplies its noninteractive
+# SSH default. The operator's SSH configuration always wins: GIT_SSH_COMMAND,
+# GIT_SSH and core.sshCommand (for example a per-repository deploy key) are
+# never overridden. Host key verification is never disabled either way.
+select_ssh_default() {
+  git_ssh_default=1
+  if [[ -n ${GIT_SSH_COMMAND:-} || -n ${GIT_SSH:-} ]]; then
+    git_ssh_default=0
+    return 0
+  fi
+  if as_git_user config --get core.sshCommand >/dev/null 2>&1; then
+    git_ssh_default=0
   fi
 }
 
@@ -269,6 +267,7 @@ read_state() {
       prev_tag) state_prev_tag=$value ;;
       prev_commit) state_prev_commit=$value ;;
       prev_ref) state_prev_ref=$value ;;
+      prev_active) state_prev_active=$value ;;
       '') ;;
       *) die "$EX_CONFIG" "unknown key '$key' in state file $state_file" ;;
     esac
@@ -276,14 +275,16 @@ read_state() {
 
   case ${state_phase:-} in
     '') die "$EX_CONFIG" "state file has no phase: $state_file" ;;
-    applied | pending) ;;
+    applied | pending | rollback) ;;
     *) die "$EX_CONFIG" "invalid state phase '${state_phase}'" ;;
   esac
   [[ ${state_commit:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
     die "$EX_CONFIG" "invalid commit in state file $state_file"
-  if [[ $state_phase == pending ]]; then
+  if [[ $state_phase != applied ]]; then
     [[ ${state_prev_commit:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
-      die "$EX_CONFIG" "invalid previous commit in pending state file $state_file"
+      die "$EX_CONFIG" "invalid previous commit in $state_phase state file $state_file"
+    [[ ${state_prev_active:-} =~ ^[01]$ ]] ||
+      die "$EX_CONFIG" "invalid previous unit state in $state_phase state file $state_file"
   fi
   if [[ -n ${state_version:-} ]]; then
     [[ $state_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
@@ -291,32 +292,38 @@ read_state() {
   fi
 }
 
-write_state() {
-  local phase=$1 version=$2 tag=$3 commit=$4
-  local prev_version=$5 prev_tag=$6 prev_commit=$7 prev_ref=$8
+# persist_state atomically replaces the state file with the current state_*
+# values. Callers set the fields through the helpers below.
+persist_state() {
   local tmp
   tmp=$(mktemp "$state_dir/.state.XXXXXX") || die "$EX_CONFIG" "cannot create state file"
   {
-    printf 'phase=%s\n' "$phase"
-    printf 'version=%s\n' "$version"
-    printf 'tag=%s\n' "$tag"
-    printf 'commit=%s\n' "$commit"
-    printf 'prev_version=%s\n' "$prev_version"
-    printf 'prev_tag=%s\n' "$prev_tag"
-    printf 'prev_commit=%s\n' "$prev_commit"
-    printf 'prev_ref=%s\n' "$prev_ref"
+    printf 'phase=%s\n' "$state_phase"
+    printf 'version=%s\n' "$state_version"
+    printf 'tag=%s\n' "$state_tag"
+    printf 'commit=%s\n' "$state_commit"
+    printf 'prev_version=%s\n' "$state_prev_version"
+    printf 'prev_tag=%s\n' "$state_prev_tag"
+    printf 'prev_commit=%s\n' "$state_prev_commit"
+    printf 'prev_ref=%s\n' "$state_prev_ref"
+    printf 'prev_active=%s\n' "$state_prev_active"
   } >"$tmp" || { rm -f -- "$tmp"; die "$EX_CONFIG" "cannot write state file"; }
   chmod 600 "$tmp" || { rm -f -- "$tmp"; die "$EX_CONFIG" "cannot protect state file"; }
   mv -f -- "$tmp" "$state_file" || die "$EX_CONFIG" "cannot replace state file"
+}
 
-  state_phase=$phase
-  state_version=$version
-  state_tag=$tag
-  state_commit=$commit
-  state_prev_version=$prev_version
-  state_prev_tag=$prev_tag
-  state_prev_commit=$prev_commit
-  state_prev_ref=$prev_ref
+# set_state_applied records a revision whose checkout and service are done.
+set_state_applied() {
+  state_phase=applied
+  state_version=$1
+  state_tag=$2
+  state_commit=$3
+  state_prev_version=
+  state_prev_tag=
+  state_prev_commit=
+  state_prev_ref=
+  state_prev_active=
+  persist_state
 }
 
 # record_applied writes the applied state only when it actually changed.
@@ -326,7 +333,35 @@ record_applied() {
     $state_tag == "$tag" && $state_commit == "$commit" ]]; then
     return 0
   fi
-  write_state applied "$version" "$tag" "$commit" "" "" "" ""
+  set_state_applied "$version" "$tag" "$commit"
+}
+
+# set_state_pending records an update in progress: the checkout may move to
+# version/tag/commit and prev_* describe the revision to restore on failure.
+# prev_active is 1 when the unit was running before the update.
+set_state_pending() {
+  state_phase=pending
+  state_version=$1
+  state_tag=$2
+  state_commit=$3
+  state_prev_version=$4
+  state_prev_tag=$5
+  state_prev_commit=$6
+  state_prev_ref=$7
+  state_prev_active=$8
+  persist_state
+}
+
+# set_state_rollback records that version/tag/commit could not be deployed
+# and that the previous revision must be restored and restarted.
+set_state_rollback() {
+  state_phase=rollback
+  state_prev_version=$1
+  state_prev_tag=$2
+  state_prev_commit=$3
+  state_prev_active=$4
+  state_prev_ref=
+  persist_state
 }
 
 # ---------------------------------------------------------------------------
@@ -452,7 +487,7 @@ detect_current() {
   # Local tags are only trusted when the remote advertises the same object.
   local -a tags=()
   mapfile -t tags < <(as_git_user tag --points-at HEAD)
-  local tag version local_sha remote_sha best_version= best_tag=
+  local tag version local_sha remote_sha best_version='' best_tag=''
   for tag in "${tags[@]}"; do
     version=$(parse_stable_version "$tag") || continue
     local_sha=$(as_git_user rev-parse --verify "refs/tags/$tag") || continue
@@ -547,9 +582,15 @@ switch_to() {
   as_git_user switch --detach --no-overwrite-ignore --quiet "$commit"
 }
 
-# restart_unit restarts the configured unit. In "update" mode an inactive unit
-# is left alone (documented policy for intentionally stopped services); in
-# "recover" mode it is a best-effort recovery after a failed restart.
+# unit_active_state prints systemctl's is-active value (possibly empty).
+unit_active_state() {
+  systemctl is-active "$unit" 2>/dev/null || true
+}
+
+# restart_unit restarts the configured unit.
+#   update  - an inactive unit was intentionally stopped: leave it alone.
+#   recover - the unit was running before the update: restart it even when a
+#             failed restart left it inactive.
 restart_unit() {
   local mode=$1 load_state active
   load_state=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
@@ -561,78 +602,129 @@ restart_unit() {
     err "unit $unit is not loaded (LoadState=$load_state)"
     return 1
   fi
-  active=$(systemctl is-active "$unit" 2>/dev/null || true)
-  case $active in
-    active | failed) ;;
-    inactive)
-      if [[ $mode == recover ]]; then
-        err "unit $unit is inactive; not starting it during recovery"
+  if [[ $mode == update ]]; then
+    active=$(unit_active_state)
+    case $active in
+      active | failed) ;;
+      inactive)
+        warn "unit $unit is inactive; not starting an intentionally stopped unit"
+        return 0
+        ;;
+      *)
+        err "unit $unit is in state '${active:-unknown}'; refusing to restart it"
         return 1
-      fi
-      warn "unit $unit is inactive; not starting an intentionally stopped unit"
-      return 0
-      ;;
-    *)
-      err "unit $unit is in state '${active:-unknown}'; refusing to restart it"
-      return 1
-      ;;
-  esac
+        ;;
+    esac
+  fi
   info "restarting $unit"
   systemctl restart "$unit"
 }
 
+# unit_restart_owed reports whether a restart is still owed after an
+# interrupted operation: the unit was running before it, or it runs now.
+unit_restart_owed() {
+  local active
+  (( ${1:-0} )) && return 0
+  active=$(unit_active_state)
+  case $active in
+    active | failed) return 0 ;;
+  esac
+  return 1
+}
+
+# rollback_to restores the previous revision after a failed update. The
+# rollback intent is recorded before the checkout moves, so an interruption or
+# a failed restart is retried by the next run instead of being reported as
+# applied.
 rollback_to() {
-  local commit=$1 version=$2 tag=$3
+  local commit=$1 version=$2 tag=$3 active=$4
+  set_state_rollback "$version" "$tag" "$commit" "$active"
   if ! switch_to "$commit"; then
     err "rollback: failed to switch checkout back to $commit"
     return 1
   fi
-  record_applied "$version" "$tag" "$commit"
-  if ! restart_unit recover; then
+  if unit_restart_owed "$active" && ! restart_unit recover; then
     err "rollback: restart of $unit at the previous revision failed"
     return 1
   fi
-  info "rollback: restored $commit and restarted $unit"
+  set_state_applied "$version" "$tag" "$commit"
+  info "rollback: restored $commit${tag:+ ($tag)}"
   return 0
 }
 
-# resolve_pending finishes an update that was interrupted between the checkout
-# switch and the restart (or the state write).
+# resolve_pending finishes an interrupted update or rollback. The state file
+# records the intent before the checkout or the service is touched, so an
+# interruption never turns an unfinished restart into an applied revision.
 resolve_pending() {
-  [[ $state_phase == pending ]] || return 0
+  case ${state_phase:-} in
+    '' | applied) return 0 ;;
+    pending) resolve_pending_update ;;
+    rollback) resolve_pending_rollback ;;
+  esac
+}
+
+resolve_pending_update() {
   local head
   head=$(git_head) || die "$EX_CHECKOUT" "cannot resolve HEAD"
 
   if [[ $head == "$state_commit" ]]; then
     info "recovering interrupted update to $state_tag ($state_commit)"
-    if restart_unit update; then
-      record_applied "$state_version" "$state_tag" "$state_commit"
-      info "interrupted update recovered"
-      return 0
+    # Never restart unreviewed local modifications.
+    ensure_clean
+    if unit_restart_owed "$state_prev_active" && ! restart_unit recover; then
+      err "restart failed while recovering the interrupted update; rolling back to $state_prev_commit"
+      if rollback_to "$state_prev_commit" "$state_prev_version" "$state_prev_tag" "$state_prev_active"; then
+        die "$EX_RESTART" "interrupted update could not be applied; rolled back to the previous revision"
+      fi
+      die "$EX_RESTART" "interrupted update could not be applied and rollback was not fully successful; manual intervention required"
     fi
-    err "restart failed while recovering the interrupted update; rolling back to $state_prev_commit"
-    if rollback_to "$state_prev_commit" "$state_prev_version" "$state_prev_tag"; then
-      die "$EX_RESTART" "interrupted update could not be applied; rolled back to the previous revision"
-    fi
-    die "$EX_RESTART" "interrupted update could not be applied and rollback was not fully successful; manual intervention required"
+    set_state_applied "$state_version" "$state_tag" "$state_commit"
+    info "interrupted update recovered"
+    return 0
   fi
 
   if [[ $head == "$state_prev_commit" ]]; then
+    # The switch never happened, so no restart is owed.
     info "discarding pending update to $state_tag (previous ref: ${state_prev_ref:-detached}): checkout is still at the previous commit"
-    record_applied "$state_prev_version" "$state_prev_tag" "$state_prev_commit"
+    set_state_applied "$state_prev_version" "$state_prev_tag" "$state_prev_commit"
     return 0
   fi
 
   die "$EX_CHECKOUT" "pending update expects checkout at $state_commit or $state_prev_commit but HEAD is $head; manual intervention required"
 }
 
+resolve_pending_rollback() {
+  local head
+  head=$(git_head) || die "$EX_CHECKOUT" "cannot resolve HEAD"
+  ensure_clean
+
+  if [[ $head == "$state_commit" ]]; then
+    info "resuming rollback from $state_commit to $state_prev_commit"
+    if ! switch_to "$state_prev_commit"; then
+      die "$EX_RESTART" "cannot resume rollback: failed to restore $state_prev_commit; manual intervention required"
+    fi
+    head=$(git_head) || die "$EX_CHECKOUT" "cannot resolve HEAD"
+  fi
+  [[ $head == "$state_prev_commit" ]] ||
+    die "$EX_CHECKOUT" "rollback state expects checkout at $state_commit or $state_prev_commit but HEAD is $head; manual intervention required"
+
+  if unit_restart_owed "$state_prev_active" && ! restart_unit recover; then
+    die "$EX_RESTART" "rollback restart of $unit at $state_prev_commit failed; the rollback stays pending for the next run"
+  fi
+  set_state_applied "$state_prev_version" "$state_prev_tag" "$state_prev_commit"
+  info "rollback recovered: restored ${state_prev_tag:-$state_prev_commit}"
+}
+
 perform_update() {
   local prev_commit=$head_commit prev_ref prev_version=$current_version prev_tag=$current_tag
+  local prev_active=1 active
   prev_ref=$(as_git_user symbolic-ref --quiet --short HEAD 2>/dev/null || true)
   prev_ref=${prev_ref//$'\n'/}
   ensure_clean
-  write_state pending "$target_version" "$target_tag" "$target_commit" \
-    "$prev_version" "$prev_tag" "$prev_commit" "$prev_ref"
+  active=$(unit_active_state)
+  [[ $active == inactive ]] && prev_active=0
+  set_state_pending "$target_version" "$target_tag" "$target_commit" \
+    "$prev_version" "$prev_tag" "$prev_commit" "$prev_ref" "$prev_active"
 
   info "updating $checkout from ${prev_tag:-$prev_commit} to $target_tag ($target_commit)"
   if ! switch_to "$target_commit"; then
@@ -658,7 +750,7 @@ perform_update() {
 
   if ! restart_unit update; then
     err "restart of $unit failed after updating to $target_tag; rolling back to $prev_commit"
-    if rollback_to "$prev_commit" "$prev_version" "$prev_tag"; then
+    if rollback_to "$prev_commit" "$prev_version" "$prev_tag" "$prev_active"; then
       die "$EX_RESTART" "restart of $unit failed; checkout was rolled back to the previous revision"
     fi
     die "$EX_RESTART" "restart of $unit failed and rollback was not fully successful; manual intervention required"
@@ -680,11 +772,11 @@ main() {
   esac
 
   load_config
-  check_config_file
   require_tools
   resolve_git_user
   canonicalize_checkout
   ensure_checkout
+  select_ssh_default
   setup_paths
   acquire_lock
   read_state

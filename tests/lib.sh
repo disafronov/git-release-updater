@@ -60,8 +60,11 @@ new_case() {
   export PATH="$BIN:$ORIG_PATH"
   export FAKE_SYSTEMCTL_LOG="$CASE_DIR/systemctl.log"
   export FAKE_SYSTEMCTL_COUNTER="$CASE_DIR/systemctl.count"
+  export FAKE_UNIT_STATE_FILE="$CASE_DIR/unit.state"
   : > "$FAKE_SYSTEMCTL_LOG"
+  rm -f "$FAKE_UNIT_STATE_FILE"
   export FAKE_UNIT_STATE=active
+  export FAKE_UNIT_STATE_AFTER_FAIL=
   export FAKE_UNIT_LOAD_STATE=loaded
   export FAKE_RESTART_FAIL=never
   export FAKE_RESTART_SLEEP=0
@@ -84,6 +87,9 @@ case $command in
     ;;
   is-active)
     state=${FAKE_UNIT_STATE:-active}
+    if [[ -f ${FAKE_UNIT_STATE_FILE:-} ]]; then
+      state=$(cat "$FAKE_UNIT_STATE_FILE")
+    fi
     printf '%s\n' "$state"
     [[ $state == active ]]
     ;;
@@ -100,11 +106,21 @@ case $command in
     if [[ ${FAKE_RESTART_SLEEP:-0} != 0 ]]; then
       sleep "$FAKE_RESTART_SLEEP"
     fi
+    failed=0
     case ${FAKE_RESTART_FAIL:-never} in
-      always) exit 1 ;;
-      first) [[ $count -eq 1 ]] && exit 1 ;;
-      second) [[ $count -eq 2 ]] && exit 1 ;;
+      always) failed=1 ;;
+      first) [[ $count -eq 1 ]] && failed=1 ;;
+      second) [[ $count -eq 2 ]] && failed=1 ;;
     esac
+    if [[ $failed == 1 ]]; then
+      # A failed restart may leave the unit inactive; the updater must not
+      # mistake that for an intentionally stopped unit.
+      if [[ -n ${FAKE_UNIT_STATE_AFTER_FAIL:-} ]]; then
+        printf '%s' "$FAKE_UNIT_STATE_AFTER_FAIL" > "${FAKE_UNIT_STATE_FILE:?}"
+      fi
+      exit 1
+    fi
+    printf 'active' > "${FAKE_UNIT_STATE_FILE:?}"
     ;;
 esac
 exit 0
@@ -146,9 +162,35 @@ if [[ -n \${CRASH_GIT_COMMAND:-} && -e \${CRASH_MARKER:-/nonexistent} ]] && cont
   kill -9 \$PPID
   exit 0
 fi
+if [[ -n \${CRASH_GIT_SWITCH_TO:-} ]] && contains switch "\$@" && contains "\${CRASH_GIT_SWITCH_TO}" "\$@"; then
+  "\$real_git" "\$@" || exit \$?
+  kill -9 \$PPID
+  exit 0
+fi
 exec "\$real_git" "\$@"
 EOF
   chmod +x "$BIN/git"
+}
+
+# install_fake_ssh puts an ssh stand-in first in PATH. It records how Git
+# invoked it and behaves like an unreachable host.
+install_fake_ssh() {
+  cat > "$BIN/ssh" <<'EOF'
+#!/usr/bin/env bash
+# Test stand-in for ssh: record the invocation, then fail the connection.
+set -u
+printf '%s\n' "$*" >> "${FAKE_SSH_LOG:?}"
+exit 255
+EOF
+  chmod +x "$BIN/ssh"
+  export FAKE_SSH_LOG="$CASE_DIR/ssh.log"
+  : > "$FAKE_SSH_LOG"
+}
+
+# use_ssh_remote points the deployment remote at an SSH URL so that the
+# effective SSH command can be observed.
+use_ssh_remote() {
+  git -C "$DEPLOY" remote set-url origin ssh://git@example.invalid/repo.git
 }
 
 # --- repository helpers ----------------------------------------------------
@@ -252,6 +294,15 @@ assert_restart_count() {
   local got
   got=$(grep -c '^restart ' "$FAKE_SYSTEMCTL_LOG" || true)
   [[ $got == "$1" ]] || fail "expected $1 restart(s), got $got"
+}
+
+assert_ssh_log_contains() {
+  grep -q -- "$1" "$FAKE_SSH_LOG" || fail "ssh log does not contain: $1"
+}
+
+assert_ssh_log_not_contains() {
+  grep -q -- "$1" "$FAKE_SSH_LOG" && fail "ssh log unexpectedly contains: $1"
+  return 0
 }
 
 assert_file_content() {
