@@ -1,0 +1,39 @@
+---
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - main
+      - rc
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Run ShellCheck
+        run: shellcheck git-release-update tests/lib.sh tests/run.sh tests/cases/*.sh
+
+  test:
+    name: Regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Run regression tests
+        run: bash tests/run.sh
+
+      - name: Install and verify systemd units
+        run: |
+          sudo make install
+          sudo touch /etc/git-release-update/test.env
+          systemd-analyze verify git-release-update@test.service git-release-update@test.timer

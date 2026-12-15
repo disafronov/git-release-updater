@@ -1,0 +1,11 @@
+[Unit]
+Description=Update Git release checkout %i
+Documentation=https://github.com/disafronov/git-release-updater
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/git-release-update/%i.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/git-release-update/%i.env
+ExecStart=/usr/local/bin/git-release-update
