@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly update of Git release checkout %i
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
