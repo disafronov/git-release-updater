@@ -95,3 +95,42 @@ test_switch_failure_no_change() {
   assert_head_tag v1.0.0
   assert_restart_count 0
 }
+
+test_explicit_ssh_identity() {
+  new_case
+  seed_commit app.txt one
+  tag_light v1.0.0
+  deploy_clone
+  deploy_tag v1.0.0
+  use_ssh_remote
+  install_fake_ssh
+  local key="$CASE_DIR/key with spaces"
+  touch "$key"
+  git -C "$DEPLOY" config core.sshCommand "ssh -o IdentityFile=/keys/ignored"
+
+  run_update GRU_SSH_IDENTITY_FILE="$key" GIT_SSH_COMMAND="ssh -o IdentityFile=/keys/env"
+  assert_status 3
+  assert_ssh_log_contains "BatchMode=yes"
+  assert_ssh_log_contains "IdentitiesOnly=yes"
+  assert_ssh_log_contains "IdentityAgent=none"
+  assert_ssh_log_contains "$key"
+  assert_ssh_log_not_contains "/keys/ignored"
+  assert_ssh_log_not_contains "/keys/env"
+  assert_restart_count 0
+}
+
+test_missing_explicit_ssh_identity() {
+  new_case
+  seed_commit app.txt one
+  tag_light v1.0.0
+  deploy_clone
+  deploy_tag v1.0.0
+  use_ssh_remote
+  install_fake_ssh
+
+  run_update GRU_SSH_IDENTITY_FILE="$CASE_DIR/missing"
+  assert_status 1
+  assert_log_contains "GRU_SSH_IDENTITY_FILE"
+  [[ ! -s $FAKE_SSH_LOG ]] || fail "unexpected SSH invocation"
+  assert_restart_count 0
+}
