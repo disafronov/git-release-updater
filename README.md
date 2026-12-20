@@ -97,6 +97,7 @@ Each instance reads `/etc/git-release-update/<instance>.env`, a systemd
 | `GRU_REMOTE` | no | Git remote name or URL. Default: `origin`. |
 | `GRU_GIT_USER` | yes | User owning the checkout; Git runs as this user. |
 | `GRU_SYSTEMD_UNIT` | yes | systemd unit restarted after a revision change. |
+| `GRU_SSH_IDENTITY_FILE` | no | Absolute path to an SSH identity readable by the checkout owner. Overrides SSH command settings when set. |
 | `GRU_INITIALIZE` | no | Set to `1` for a one-time non-fast-forward switch. |
 
 Examples for both consumers live in `examples/`. Replace paths, users and unit
@@ -117,7 +118,12 @@ names with the real ones; the examples deliberately use placeholders.
   existing SSH keys, agent or HTTPS credential helper. `GIT_TERMINAL_PROMPT=0`
   is set and a noninteractive SSH default (`BatchMode=yes`) is supplied only
   when neither `GIT_SSH_COMMAND`, `GIT_SSH` nor `core.sshCommand` is configured;
-  an operator's SSH command, such as a per-repository deploy key, is preserved.
+  an operator's SSH command, such as a per-repository deploy key, is preserved
+  unless `GRU_SSH_IDENTITY_FILE` is explicitly set. That option selects the
+  identity with `BatchMode=yes`, `IdentitiesOnly=yes` and `IdentityAgent=none`,
+  without relying on an agent. The path must be absolute and cannot contain
+  newline, carriage return, percent or dollar characters. Missing or unreadable
+  files fail with configuration error 1 before remote access.
   SSH host key verification is never disabled. Unknown host keys fail the run;
   populate `known_hosts` for the checkout owner beforehand. Prefer SSH keys or
   a credential helper over credentials embedded in the remote URL.
