@@ -174,6 +174,8 @@ as_git_user() {
   local -a env_sets=(HOME="$git_home" GIT_TERMINAL_PROMPT=0)
   if [[ -n $ssh_identity_file ]]; then
     env_opts+=(-u SSH_AUTH_SOCK)
+    # Expand the identity path in Git’s SSH shell, not in the updater.
+    # shellcheck disable=SC2016
     env_sets+=("GRU_SSH_IDENTITY_FILE=$ssh_identity_file"
       'GIT_SSH_COMMAND=ssh -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$GRU_SSH_IDENTITY_FILE"')
   elif (( git_ssh_default )); then
@@ -194,9 +196,10 @@ as_git_user() {
 validate_ssh_identity() {
   [[ -n $ssh_identity_file ]] || return 0
   if (( EUID == 0 )) && (( git_uid != 0 )); then
-    runuser -u "$git_user" -- test -f "$ssh_identity_file" &&
-      runuser -u "$git_user" -- test -r "$ssh_identity_file" ||
+    if ! runuser -u "$git_user" -- test -f "$ssh_identity_file" ||
+      ! runuser -u "$git_user" -- test -r "$ssh_identity_file"; then
       die "$EX_CONFIG" "GRU_SSH_IDENTITY_FILE is not a readable regular file for $git_user"
+    fi
   else
     [[ -f $ssh_identity_file && -r $ssh_identity_file ]] ||
       die "$EX_CONFIG" "GRU_SSH_IDENTITY_FILE is not a readable regular file for $git_user"
